@@ -29,6 +29,16 @@ use inode_allocator::InodeAllocator;
 const TTL: Duration = Duration::from_secs(30);
 const CACHE_DURATION: Duration = Duration::from_secs(5);
 
+// Flags returned from `open`/`create` for regular files. On Linux, direct I/O
+// must be requested per file handle (libfuse3 rejects it as a mount option), so
+// we set FOPEN_DIRECT_IO to bypass the page cache and always serve live FHIR
+// data. On macOS the `direct_io` mount option already covers this, so no
+// per-file flag is needed.
+#[cfg(target_os = "macos")]
+const OPEN_FILE_FLAGS: u32 = 0;
+#[cfg(not(target_os = "macos"))]
+const OPEN_FILE_FLAGS: u32 = fuser::consts::FOPEN_DIRECT_IO;
+
 const README_CONTENT: &str = include_str!("../assets/README.md");
 const SEARCH_README_CONTENT: &str = include_str!("../assets/SEARCH_README.md");
 
@@ -1266,7 +1276,7 @@ impl Filesystem for FhirFuse {
             };
 
             println!("[create]: Temp file {} in parent {}", name_str, parent);
-            reply.created(&TTL, &attr, 0, inode, 0);
+            reply.created(&TTL, &attr, 0, inode, OPEN_FILE_FLAGS);
             return;
         }
 
@@ -1346,7 +1356,7 @@ impl Filesystem for FhirFuse {
             };
 
             println!("[create]: {}/{}", resource_type, name_str);
-            reply.created(&TTL, &attr, 0, inode, 0);
+            reply.created(&TTL, &attr, 0, inode, OPEN_FILE_FLAGS);
         } else {
             println!(
                 "[create]: DENIED - parent {} is not a resource directory, file={}",
@@ -1623,7 +1633,7 @@ impl Filesystem for FhirFuse {
 
     fn open(&mut self, _req: &Request, ino: u64, _flags: i32, reply: fuser::ReplyOpen) {
         if self.temp_files.contains_key(&ino) {
-            reply.opened(0, 0);
+            reply.opened(0, OPEN_FILE_FLAGS);
             return;
         }
 
@@ -1631,7 +1641,7 @@ impl Filesystem for FhirFuse {
             Some(VFSEntry::TextFile(_))
             | Some(VFSEntry::FHIRResource(_))
             | Some(VFSEntry::ResourceVersion(_)) => {
-                reply.opened(0, 0);
+                reply.opened(0, OPEN_FILE_FLAGS);
             }
             Some(VFSEntry::OperationExecution(exec)) => {
                 // Ensure operation is executed if not cached
@@ -1656,7 +1666,7 @@ impl Filesystem for FhirFuse {
                                 exec_mut.result = Some(content);
                                 exec_mut.last_executed = Some(std::time::Instant::now());
                             }
-                            reply.opened(0, 0);
+                            reply.opened(0, OPEN_FILE_FLAGS);
                         }
                         Err(e) => {
                             println!("[open] Failed to execute operation: {}", e);
@@ -1664,7 +1674,7 @@ impl Filesystem for FhirFuse {
                         }
                     }
                 } else {
-                    reply.opened(0, 0);
+                    reply.opened(0, OPEN_FILE_FLAGS);
                 }
             }
             Some(_) => {
@@ -1984,18 +1994,27 @@ fn main() {
 
     let fs = FhirFuse::new(fhir_base_url.clone(), http_client, runtime);
 
-    let options = vec![
+    let mut options = vec![
         MountOption::RW,
-        MountOption::CUSTOM("direct_io".to_string()),
-        MountOption::CUSTOM("max_readahead=0".to_string()),
-        MountOption::CUSTOM("sync_read".to_string()),
         MountOption::Sync,
         MountOption::DirSync,
         MountOption::FSName("fhir-fuse".to_string()),
-        MountOption::CUSTOM("noappledouble".to_string()),
-        MountOption::CUSTOM("noapplexattr".to_string()),
         MountOption::AllowOther, // Allow other users/apps to access
     ];
+
+    // macFUSE-specific options. libfuse3 on Linux rejects these as unknown
+    // `-o` options and aborts the mount, so only pass them on macOS.
+    // `direct_io`/`max_readahead=0`/`sync_read` disable caching/readahead so
+    // the filesystem always reflects live FHIR data; `noappledouble`/
+    // `noapplexattr` suppress macOS metadata files.
+    #[cfg(target_os = "macos")]
+    {
+        options.push(MountOption::CUSTOM("direct_io".to_string()));
+        options.push(MountOption::CUSTOM("max_readahead=0".to_string()));
+        options.push(MountOption::CUSTOM("sync_read".to_string()));
+        options.push(MountOption::CUSTOM("noappledouble".to_string()));
+        options.push(MountOption::CUSTOM("noapplexattr".to_string()));
+    }
 
     match fuser::mount2(fs, mountpoint, &options) {
         Ok(_) => println!("Filesystem unmounted"),
